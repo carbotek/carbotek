@@ -37,7 +37,14 @@ def _template(*styles: str, normal: str = "Normal", with_styles: bool = True) ->
         + "".join(styles)
         + "</w:styles>"
     )
-    return document(marker, **{"word/styles.xml": styles_xml, "word/_rels/document.xml.rels": _RELS})
+    return document(
+        marker,
+        overrides={"word/styles.xml": "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"},
+        **{
+            "word/styles.xml": styles_xml,
+            "word/_rels/document.xml.rels": _RELS,
+        },
+    )
 
 
 def _style_ids(output: bytes) -> list[str]:
