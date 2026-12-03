@@ -1,15 +1,12 @@
 # pyright: strict, reportPrivateUsage=false
 """Safe, tree-based conversion of basic HTML markers into Word paragraphs."""
 
-import posixpath
 import re
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import cached_property
-from string import ascii_lowercase, ascii_uppercase
 from typing import Any, Literal
-from urllib.parse import unquote, urlsplit
 
 from lxml import etree, html  # pyright: ignore[reportAttributeAccessIssue]
 lazy from PIL import ImageColor
@@ -22,7 +19,7 @@ from carbotek.formatters.docx import check_url
 from carbotek.formatters.number import number_string
 from carbotek.markers import Marker
 from carbotek.ooxml.ns import NAMESPACES, qn
-from carbotek.ooxml.parts import member_name, part_key, part_uri, relationship_part_name, target_name
+from carbotek.ooxml.parts import part_content_type, part_override, related_part_name, relationship_part_name
 from carbotek.ooxml.xml import parse_xml, serialize_xml
 from carbotek.options import RenderOptions
 from carbotek.package import TemplatePackage, TemplatePart
@@ -50,8 +47,6 @@ _BLOCK_TAGS = {
     "ul",
 }
 _RELATIONSHIP_TYPE = NAMESPACES["r"] + "/"
-_ASCII_LOWER = str.maketrans(ascii_uppercase, ascii_lowercase)
-_MAX_NUMBERING_ID = (1 << 31) - 1
 _HEADING_STYLE = (("2F5496", 32), ("2F5496", 26), ("1F3763", 24), ("2F5496", 22), ("2F5496", 22), ("1F3763", 22))
 # Bullets of generated lists name no font, so they are drawn in the font of the item text. All three
 # characters are in both Windows-1251 and Windows-1252: a font that can show the text has them too.
@@ -62,29 +57,14 @@ def _relationship_root(part: TemplatePart | None) -> etree._Element:
     return parse_xml(part.content, part.name) if part is not None else etree.Element(qn("rel:Relationships"))
 
 
-def _decode_part_path(path: str) -> str | None:
-    try:
-        decoded = unquote(path, errors="strict")
-    except UnicodeDecodeError:
-        return None
-    if "\\" in decoded or decoded.count("/") != path.count("/") or re.search(r"[\x00-\x1f\x7f]", decoded):
-        return None
-    if any(
-        original != segment and segment in {".", ".."}
-        for original, segment in zip(path.split("/"), decoded.split("/"), strict=True)
-    ):
-        return None
-    return decoded
-
-
 @dataclass
 class _HtmlPart:
     package: TemplatePackage
     kind: Literal["styles", "numbering"]
 
-    @cached_property
+    @property
     def rels_name(self) -> str:
-        return relationship_part_name(self.package.parts, self.package.main_document)
+        return relationship_part_name(self.package.main_document)
 
     @property
     def relationship_type(self) -> str:
@@ -92,43 +72,14 @@ class _HtmlPart:
 
     @cached_property
     def target(self) -> str | None:
-        rels = _relationship_root(self.package.parts.get(self.rels_name))
-        for node in rels.findall(qn("rel:Relationship")):
-            if node.get("Type") != self.relationship_type:
-                continue
-            if node.get("TargetMode", "Internal") != "Internal":
-                raise CorruptedTemplateError(f"DOCX {self.kind} relationship must be internal")
-            raw_target = node.get("Target", "")
-            target = self._internal_path(raw_target)
-            if target is None:
-                raise CorruptedTemplateError(f"Invalid DOCX {self.kind} relationship target")
-            # Strip the package-root slash before normalizing so paths above it remain detectable.
-            name = (
-                target_name("", target[1:])
-                if target.startswith("/")
-                else target_name(self.package.main_document, target)
-            )
-            if name in {".", ".."} or name.startswith("../") or target.endswith(("/", "/.", "/..")):
-                raise CorruptedTemplateError(f"Invalid DOCX {self.kind} relationship target")
-            return name
-        return None
+        rels = self.package.parts.get(self.rels_name)
+        if rels is None:
+            return None
+        return related_part_name(parse_xml(rels.content, rels.name), self.package.main_document, self.relationship_type)
 
-    @staticmethod
-    def _internal_path(target: str) -> str | None:
-        if target.startswith("//") or any(char in target for char in "?#") or re.search(r"[\x00-\x20\x7f]", target):
-            return None
-        try:
-            reference = urlsplit(target)
-        except ValueError:
-            return None
-        if reference.scheme or reference.netloc:
-            return None
-        path = _decode_part_path(reference.path)
-        return reference.path if path is not None and path.strip() not in {"", ".", ".."} else None
-
-    @cached_property
+    @property
     def name(self) -> str:
-        return member_name(self.package.parts, self.target or f"word/{self.kind}.xml")
+        return self.target if self.target is not None else f"word/{self.kind}.xml"
 
     @property
     def content_type(self) -> str:
@@ -136,33 +87,17 @@ class _HtmlPart:
 
     def load(self) -> etree._Element | None:
         part = self.package.parts.get(self.name)
-        if part is None:
-            if self.target is not None:
-                raise CorruptedTemplateError(f"Missing DOCX {self.kind} relationship target: {self.name}")
-            return None
         if self.target is not None:
+            if part is None:
+                raise CorruptedTemplateError(f"Missing DOCX {self.kind} relationship target: {self.name}")
             manifest = self.package.parts.get("[Content_Types].xml")
-            declarations = parse_xml(manifest.content) if manifest is not None else etree.Element("Types")
-            override = next(
-                (
-                    node
-                    for node in declarations.findall(qn("ct:Override"))
-                    if part_key(node.get("PartName", "")) == part_key(f"/{self.name}")
-                ),
-                None,
+            content_type = (
+                part_content_type(parse_xml(manifest.content, manifest.name), part.name) if manifest else None
             )
-            _, separator, extension = posixpath.basename(self.name).translate(_ASCII_LOWER).rpartition(".")
-            default = next(
-                (
-                    node
-                    for node in declarations.findall(qn("ct:Default"))
-                    if separator and node.get("Extension", "").translate(_ASCII_LOWER) == extension
-                ),
-                None,
-            )
-            declaration = override if override is not None else default
-            if declaration is None or declaration.get("ContentType", "").translate(_ASCII_LOWER) != self.content_type:
-                raise CorruptedTemplateError(f"Invalid DOCX {self.kind} ContentType: {self.name}")
+            if (content_type or "").lower() != self.content_type:
+                raise CorruptedTemplateError(f"Invalid DOCX {self.kind} ContentType: {part.name}")
+        if part is None:
+            return None
         root = parse_xml(part.content, part.name)
         if root.tag != qn(f"w:{self.kind}"):
             raise CorruptedTemplateError(f"Invalid DOCX {self.kind} part: {part.name}")
@@ -262,20 +197,12 @@ class _HtmlNumbering:
         values = (node.get(qn(attribute), "").strip(" \t\r\n") for node in self.root.findall(qn(element)))
         return {int(value) for value in values if re.fullmatch(r"[+-]?[0-9]+", value)}
 
-    @staticmethod
-    def _next_id(ids: set[int]) -> int:
-        candidate = max(999, max(ids, default=999)) + 1
-        if candidate > _MAX_NUMBERING_ID:
-            candidate = 1000
-            while candidate in ids:
-                candidate += 1
-        ids.add(candidate)
-        return candidate
-
     def new_list(self) -> tuple[int, etree._Element]:
         """One numbering per top-level HTML list (lib/html.js ``listId``); levels are added on use."""
-        abstract_id = self._next_id(self.abstract_ids)
-        num_id = self._next_id(self.num_ids)
+        abstract_id = max({999, *self.abstract_ids}) + 1
+        num_id = max({999, *self.num_ids}) + 1
+        self.abstract_ids.add(abstract_id)
+        self.num_ids.add(num_id)
         abstract = etree.Element(qn("w:abstractNum"))
         number_tags = (qn("w:num"), qn("w:numIdMacAtCleanup"))
         first_number = next(
@@ -314,7 +241,7 @@ class _HtmlLinks:
     def __init__(
         self, package: TemplatePackage, part_name: str, numbering: _HtmlNumbering, styles: _HtmlStyles
     ) -> None:
-        self.part_name = relationship_part_name(package.parts, part_name)
+        self.part_name = relationship_part_name(part_name)
         self.root = _relationship_root(package.parts.get(self.part_name))
         self.used = {node.get("Id") for node in self.root}
         self.urls: dict[str, str] = {}
@@ -436,16 +363,11 @@ def _ensure_part_link(related: _HtmlPart, replacements: dict[str, TemplatePart])
     content_types = package.parts.get("[Content_Types].xml")
     if content_types is not None:
         root = parse_xml(replacements.get(content_types.name, content_types).content)
-        mime = related.content_type
-        part_name = part_key(f"/{name}")
-        declaration = next(
-            (node for node in root.findall(qn("ct:Override")) if part_key(node.get("PartName", "")) == part_name),
-            None,
-        )
-        if declaration is not None and declaration.get("ContentType", "").translate(_ASCII_LOWER) != mime:
+        declaration = part_override(root, name)
+        if declaration is not None and declaration.get("ContentType", "").lower() != related.content_type:
             raise CorruptedTemplateError(f"Invalid DOCX {related.kind} ContentType: {name}")
         if declaration is None:
-            etree.SubElement(root, qn("ct:Override"), PartName=part_uri(f"/{name}"), ContentType=mime)
+            etree.SubElement(root, qn("ct:Override"), PartName=f"/{name}", ContentType=related.content_type)
             replacements[content_types.name] = TemplatePart(content_types.name, serialize_xml(root), True)
     rel_name = related.rels_name
     rels = _relationship_root(replacements.get(rel_name) or package.parts.get(rel_name))
@@ -462,7 +384,7 @@ def _ensure_part_link(related: _HtmlPart, replacements: dict[str, TemplatePart])
         qn("rel:Relationship"),
         Id=candidate,
         Type=related.relationship_type,
-        Target=posixpath.relpath(name, posixpath.dirname(package.main_document) or "."),
+        Target=f"{related.kind}.xml",
     )
     replacements[rel_name] = TemplatePart(rel_name, serialize_xml(rels), True)
     return True
@@ -473,7 +395,7 @@ def _ensure_rels_content_type(package: TemplatePackage, replacements: dict[str, 
     if content_types is None:
         return
     root = parse_xml(replacements.get(content_types.name, content_types).content)
-    if all(node.get("Extension", "").translate(_ASCII_LOWER) != "rels" for node in root.findall(qn("ct:Default"))):
+    if all(node.get("Extension", "").lower() != "rels" for node in root.findall(qn("ct:Default"))):
         etree.SubElement(
             root,
             qn("ct:Default"),
@@ -497,11 +419,8 @@ class HtmlSubstitution:
         context = MarkerContext(data=dict(data) if is_mapping(data) else {}, complement=dict(options.complement))
         new_relationships = False
         for part in package.parts.values():
-            if not part.is_xml or not (
-                part.name == package.main_document
-                or part.name.startswith(
-                    ("word/document", "word/header", "word/footer", "word/footnotes", "word/endnotes")
-                )
+            if not part.is_xml or not part.name.startswith(
+                ("word/document", "word/header", "word/footer", "word/footnotes", "word/endnotes")
             ):
                 continue
             if not part.contains(":html", attributes=False):
