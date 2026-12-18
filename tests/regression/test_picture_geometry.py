@@ -60,7 +60,13 @@ def _png() -> bytes:
 
 
 def _document(
-    *, transform: str = "", crop: str = "", inline: bool = False, fit: str = "fill", cell: bool = False
+    *,
+    transform: str = "",
+    crop: str = "",
+    inline: bool = False,
+    fit: str = "fill",
+    cell: bool = False,
+    mode: int | None = None,
 ) -> bytes:
     marker = "{d.image" + (f":imageFit('{fit}')" if fit else "") + "}"
     picture = (
@@ -89,14 +95,25 @@ def _document(
             + content
             + "</w:tc></w:tr></w:tbl>"
         )
+    settings_type = settings_rel = ""
+    if mode is not None:
+        settings_type = '<Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>'
+        settings_rel = f'<Relationship Id="rIdSettings" Target="settings.xml" Type="{R}/settings"/>'
     output = BytesIO()
     with ZipFile(output, "w") as archive:
+        if mode is not None:
+            archive.writestr(
+                "word/settings.xml",
+                f'<w:settings xmlns:w="{W}"><w:compat><w:compatSetting w:name="compatibilityMode" '
+                f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat></w:settings>',
+            )
         archive.writestr(
             "[Content_Types].xml",
             '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
             '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
             '<Default Extension="png" ContentType="image/png"/>'
-            '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>',
+            '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+            f"{settings_type}</Types>",
         )
         archive.writestr(
             "_rels/.rels",
@@ -104,7 +121,7 @@ def _document(
         )
         archive.writestr(
             "word/_rels/document.xml.rels",
-            f'<Relationships xmlns="{REL}"><Relationship Id="rIdImage" Target="media/probe.png" Type="{R}/image"/></Relationships>',
+            f'<Relationships xmlns="{REL}"><Relationship Id="rIdImage" Target="media/probe.png" Type="{R}/image"/>{settings_rel}</Relationships>',
         )
         archive.writestr(
             "word/document.xml",
@@ -202,9 +219,76 @@ def test_pdf_picture_transform(angle: int, flip_h: bool, flip_v: bool, inline: b
 
 @pytest.mark.skipif(not native_pdf_available(), reason="needs the bundled PDF engine")
 @pytest.mark.parametrize(
-    "horizontal,vertical", [("page", "page"), ("margin", "margin"), ("page", "paragraph"), ("column", "page")]
+    "cell,mode,flag,left",
+    [
+        (True, 14, "1", 72),
+        (True, 14, "0", 0),
+        (True, 15, "1", 72),
+        (True, 15, "0", 72),
+        (True, None, None, 0),
+        (True, 15, None, 0),
+        (False, 15, "1", 0),
+    ],
 )
-def test_page_axes_in_a_displaced_second_table_cell(horizontal: str, vertical: str) -> None:
+def test_page_offset_from_cell_edge(cell: bool, mode: int | None, flag: str | None, left: int) -> None:
+    # Word for Mac 16.118: page X starts at the cell edge, before its 24 pt text inset.
+    # Mode 15 does this even for layoutInCell="0". Keep the old fallback for a missing flag.
+    def position(root) -> None:
+        anchor = root.find(f".//{{{WP}}}anchor")
+        if flag is None:
+            del anchor.attrib["layoutInCell"]
+        else:
+            anchor.set("layoutInCell", flag)
+        horizontal = anchor.find(f"{{{WP}}}positionH")
+        horizontal.set("relativeFrom", "page")
+        horizontal[0].text = "635"  # 0.05 pt
+        anchor.find(f"{{{WP}}}positionV")[0].text = "15875"  # 1.25 pt below the paragraph
+        if cell:
+            margins = etree.SubElement(root.find(f".//{{{W}}}tcPr"), f"{{{W}}}tcMar")
+            etree.SubElement(margins, f"{{{W}}}left", {f"{{{W}}}w": "480", f"{{{W}}}type": "dxa"})
+
+    docx = _edit_document(_document(cell=cell, mode=mode), position)
+    (page,) = _pages(convert_docx_to_pdf(docx))
+    box = _color_box(page)
+    assert box is not None
+    assert box[:2] == pytest.approx((2 * (left + 0.05), 2 * (72 + 1.25)), abs=2)
+
+
+@pytest.mark.skipif(not native_pdf_available(), reason="needs the bundled PDF engine")
+def test_page_offset_skips_only_the_owning_cells_padding() -> None:
+    def nest(root) -> None:
+        root.find(f".//{{{WP}}}positionH").set("relativeFrom", "page")
+        inner = root.find(f".//{{{W}}}tbl")
+        inset = etree.SubElement(inner.find(f".//{{{W}}}tcPr"), f"{{{W}}}tcMar")
+        etree.SubElement(inset, f"{{{W}}}left", {f"{{{W}}}w": "480", f"{{{W}}}type": "dxa"})
+        outer = etree.fromstring(
+            f'<w:tbl xmlns:w="{W}"><w:tblPr><w:tblW w:w="9360" w:type="dxa"/></w:tblPr>'
+            '<w:tblGrid><w:gridCol w:w="9360"/></w:tblGrid><w:tr><w:tc><w:tcPr>'
+            '<w:tcMar><w:left w:w="720" w:type="dxa"/></w:tcMar></w:tcPr><w:p/></w:tc></w:tr></w:tbl>'
+        )
+        inner.getparent().replace(inner, outer)
+        outer.find(f".//{{{W}}}tc").insert(1, inner)
+
+    (page,) = _pages(convert_docx_to_pdf(_edit_document(_document(cell=True), nest)))
+    box = _color_box(page)
+    assert box is not None
+    # Page margin, outer inset, then the offset from the inner cell's edge.
+    assert box[0] == pytest.approx(2 * (72 + 36 + 72), abs=2)
+
+
+@pytest.mark.skipif(not native_pdf_available(), reason="needs the bundled PDF engine")
+@pytest.mark.parametrize(
+    "horizontal,vertical,layout_in_cell",
+    [
+        ("page", "page", False),
+        ("page", "page", True),
+        ("margin", "margin", True),
+        ("page", "paragraph", False),
+        ("page", "paragraph", True),
+        ("column", "page", True),
+    ],
+)
+def test_page_axes_in_a_displaced_second_table_cell(horizontal: str, vertical: str, layout_in_cell: bool) -> None:
     def displace(root) -> None:
         body = root.find(f"{{{W}}}body")
         padding = etree.fromstring(
@@ -226,22 +310,25 @@ def test_page_axes_in_a_displaced_second_table_cell(horizontal: str, vertical: s
     assert baseline is not None
 
     def change(root) -> None:
+        root.find(f".//{{{WP}}}anchor").set("layoutInCell", str(int(layout_in_cell)))
         root.find(f".//{{{WP}}}positionH").set("relativeFrom", horizontal)
         root.find(f".//{{{WP}}}positionV").set("relativeFrom", vertical)
 
     (page,) = _pages(convert_docx_to_pdf(_edit_document(original, change)))
     box = _color_box(page)
     assert box is not None
-    expected_x = {"page": 144, "margin": 288, "column": baseline[0]}[horizontal]
+    # At 2 px/pt the second cell starts at (72 + 234) * 2. Word adds the 72 pt offset.
+    expected_x = {"page": 756 if layout_in_cell else 144, "margin": 288, "column": baseline[0]}[horizontal]
     expected_y = {"page": 144, "margin": 288, "paragraph": baseline[1]}[vertical]
     assert abs(box[0] - expected_x) <= 2
     assert abs(box[1] - expected_y) <= 2
 
 
 @pytest.mark.skipif(not native_pdf_available(), reason="needs the bundled PDF engine")
-@pytest.mark.parametrize("mirrored", [False, True])
-def test_page_anchors_in_repeated_table_headers(mirrored: bool) -> None:
+@pytest.mark.parametrize("mirrored,layout_in_cell", [(False, False), (False, True), (True, True)])
+def test_page_anchors_in_repeated_table_headers(mirrored: bool, layout_in_cell: bool) -> None:
     def repeat(root) -> None:
+        root.find(f".//{{{WP}}}anchor").set("layoutInCell", str(int(layout_in_cell)))
         table = root.find(f".//{{{W}}}tbl")
         header = table.find(f"{{{W}}}tr")
         props = etree.Element(f"{{{W}}}trPr")
@@ -265,7 +352,9 @@ def test_page_anchors_in_repeated_table_headers(mirrored: bool) -> None:
     for index, page in enumerate(pages):
         box = _color_box(page)
         assert box is not None, f"header picture missing on page {index + 1}"
-        expected = ((1080, 1440) if index % 2 == 0 else (0, 0)) if mirrored else (288, 288)
+        expected = (432 if layout_in_cell else 288, 288)
+        if mirrored:
+            expected = (1080, 1440) if index % 2 == 0 else (0, 0)
         assert abs(box[0] - expected[0]) <= 2
         assert abs(box[1] - expected[1]) <= 2
 
