@@ -272,6 +272,9 @@ Deliberate, documented differences from the JavaScript engine:
   A missing heading style is added without a font (Carbone uses Aptos) and only for the levels the
   HTML uses. `heading 1`–`heading 6`, `Hyperlink` and `Table Grid` are found by name, so a template
   saved by a localized Word keeps using its own styles.
+  In DOCX, HTML follows the main document’s links to styles and numbering. Without a link, it
+  uses or creates the standard part. If a required link is external, its target is missing or the
+  target has an incompatible content type, rendering raises `CorruptedTemplateError`.
 - Native wheels are built only for Linux; other platforms install the pure-Python wheel, which is not tested there.
 
 ## Development

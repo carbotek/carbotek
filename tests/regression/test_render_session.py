@@ -1,6 +1,7 @@
 """Template origins and one document-wide evaluation context."""
 
 from base64 import b64encode
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
@@ -29,14 +30,17 @@ def paragraph(text: str, *, properties: str = "") -> str:
     return f"<w:p><w:r>{properties}<w:t>{escape(text)}</w:t></w:r></w:p>"
 
 
-def document(body: str, **parts: str) -> bytes:
+def document(body: str, *, overrides: Mapping[str, str] | None = None, **parts: str) -> bytes:
+    declarations = "".join(
+        f'<Override PartName="/{name}" ContentType="{mime}"/>' for name, mime in (overrides or {}).items()
+    )
     content_types = (
         '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
         '<Default Extension="xml" ContentType="application/xml"/>'
         '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
         '<Override PartName="/word/document.xml" '
         'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
-        "</Types>"
+        f"{declarations}</Types>"
     )
     files = {
         "[Content_Types].xml": content_types,
