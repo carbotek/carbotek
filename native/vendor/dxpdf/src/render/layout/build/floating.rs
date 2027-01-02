@@ -129,7 +129,7 @@ pub(super) fn extract_floating_images(
 
         let w = Pt::from(img.extent.width);
         let h = Pt::from(img.extent.height);
-        let (x, y) = resolve_anchor_position(anchor, w, h, state, frame);
+        let (mut x, y) = resolve_anchor_position(anchor, w, h, state, frame);
 
         // Table layout translates its local drawing commands several times and
         // may repeat a header row on different pages. A page reference must not
@@ -143,7 +143,26 @@ pub(super) fn extract_floating_images(
                 | AnchorPosition::Align { relative_from, .. } => *relative_from,
             };
             let (page_x, page_y) = resolve_anchor_position(anchor, w, h, state, AnchorFrame::Page);
-            if matches!(
+            // Word measures a page X offset from the cell edge when layoutInCell
+            // is on. In compatibility mode 15+ Word does this even for an explicit
+            // false. Keep the existing page origin for a missing attribute.
+            let in_cell = matches!(
+                (anchor.layout_in_cell, ctx.resolved.compatibility_mode),
+                (Some(true), _) | (Some(false), Some(15..))
+            );
+            if in_cell
+                && matches!(
+                    anchor.horizontal_position,
+                    AnchorPosition::Offset {
+                        relative_from: From::Page,
+                        ..
+                    }
+                )
+            {
+                // In the page frame the origin is zero, so page_x is the raw offset.
+                x = page_x;
+                page_anchor.from_cell_left = true;
+            } else if matches!(
                 from(&anchor.horizontal_position),
                 From::Page
                     | From::Margin

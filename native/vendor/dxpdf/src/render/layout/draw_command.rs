@@ -299,6 +299,8 @@ pub struct ResolvedPattern {
 /// final page (including the logical page parity) is known.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PageAnchor {
+    /// Skip the owning cell's text inset once. Outer cells still translate nested tables.
+    pub from_cell_left: bool,
     pub x: Option<(Pt, Pt)>,
     pub y: Option<(Pt, Pt)>,
 }

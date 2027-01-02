@@ -65,7 +65,16 @@ pub fn layout_cell(
         .commands
         .into_iter()
         .map(|mut cmd| {
-            cmd.shift(margins.left, margins.top);
+            let left = match &mut cmd {
+                super::draw_command::DrawCommand::Image { page_anchor, .. }
+                    if page_anchor.from_cell_left =>
+                {
+                    page_anchor.from_cell_left = false;
+                    Pt::ZERO
+                }
+                _ => margins.left,
+            };
+            cmd.shift(left, margins.top);
             cmd
         })
         .collect();

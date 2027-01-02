@@ -52,7 +52,18 @@ Floating pictures without text wrapping (`wrapNone`), for example a signature dr
    center, after the source crop is applied. Shared media stays shared: transforms belong to the
    placement and do not modify or re-encode the source. Page-fit continues to use the unrotated
    layout frame: rotating an overlay must not move its paragraph or table row to another page.
-6. Non-wrapping pictures in table cells retain page/margin references on each axis separately.
+6. For non-wrapping pictures in table cells, Word measures a horizontal `page` offset from
+   the cell edge before text padding when `layoutInCell="1"`. In compatibility mode 15 and
+   later this also applies to an explicit `0`. A missing attribute keeps the page origin.
+   In a full-width left-aligned table the picture skips the automatic `tblCellMar` shift.
+   Mode 14 keeps the extra width of preceding columns. Mode 15 and later remove it.
+   Floating tables in the document body use the same X for painting and text wrapping.
+   With an explicit horizontal anchor, a missing `tblpX` means zero. Center and end
+   alignment use the anchor's width. Zero offsets from text with a non-text vertical
+   anchor keep the ordinary table alignment and indent. For `tblpXSpec`, left, center and
+   right use the selected anchor and take precedence over `tblpX`. A negative offset
+   is preserved up to the left page edge, including positions inside the page margin.
+   Other page/margin references are handled independently on each axis.
    Their absolute coordinates are resolved after pagination and header/footer placement, against
    the final logical page parity. Table/cell translations and repeated header rows no longer add
    local offsets to these references. Page-relative vertical positions do not inflate the row's
